@@ -7,7 +7,9 @@ local config = {
   -- New configuration for multiple chats with persistence
   chats = {}, -- List of chats
   current_chat_id = nil, -- ID of current active chat
-  chat_buffer = nil, -- Buffer for custom chat UI
+  current_branch_id = nil, -- ID of current active branch within chat
+  chat_buffers = {}, -- Map of chat IDs to buffer IDs
+  branch_buffers = {}, -- Map of branch IDs to buffer IDs
   input_buffer = nil, -- Buffer for input in invisible mode
   chat_selection_buffer = nil, -- Buffer for chat selection
   storage_path = vim.fn.stdpath('data') .. '/qwen_chats.json', -- Path for persistent storage
@@ -245,9 +247,22 @@ end
 
 -- Function to execute Qwen CLI command asynchronously
 local function execute_qwen_cmd_async(cmd, callback)
-  -- Split the command to check if the first part (executable) exists
-  local cmd_parts = vim.split(cmd, " ")
-  local executable = cmd_parts[1]
+  -- Determine if cmd is a string or table and handle accordingly
+  local cmd_array
+  local executable
+  
+  if type(cmd) == "string" then
+    -- Split the command to check if the first part (executable) exists
+    local cmd_parts = vim.split(cmd, " ", {trimempty = true})
+    executable = cmd_parts[1]
+    cmd_array = {executable, unpack(cmd_parts, 2)}
+  elseif type(cmd) == "table" then
+    cmd_array = cmd
+    executable = cmd[1]
+  else
+    vim.notify("Invalid command type passed to execute_qwen_cmd_async", vim.log.levels.ERROR)
+    return
+  end
   
   -- Check if the executable exists (cross-platform)
   local success = false
@@ -260,7 +275,7 @@ local function execute_qwen_cmd_async(cmd, callback)
     return
   end
 
-  vim.system({cmd}, {text = true}, function(obj)
+  vim.system(cmd_array, {text = true}, function(obj)
     if obj.code == 0 then
       if callback then
         callback(obj.stdout)
@@ -511,7 +526,19 @@ end
 
 -- Function to create chat selection window
 local function create_chat_selection_window()
-  if config.chat_selection_buffer and vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+  -- Close any existing chat buffers before showing chat list
+  for chat_id, buffers in pairs(config.chat_buffers) do
+    if buffers and (buffers.left and vim.api.nvim_buf_is_valid(buffers.left) or buffers.right and vim.api.nvim_buf_is_valid(buffers.right)) then
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        if buf and ((buffers.left and buf == buffers.left) or (buffers.right and buf == buffers.right)) then
+          pcall(vim.api.nvim_win_close, win, true) -- Use pcall to avoid errors if window already closed
+        end
+      end
+    end
+  end
+  
+  if config.chat_selection_buffer and type(config.chat_selection_buffer) == "number" and vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
     -- If buffer exists, just show it
     for _, win in ipairs(vim.api.nvim_list_wins()) do
       if vim.api.nvim_win_get_buf(win) == config.chat_selection_buffer then
@@ -577,7 +604,7 @@ end
 
 -- Function to display chat list in selection buffer
 function M.display_chat_list()
-  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+  if not config.chat_selection_buffer or type(config.chat_selection_buffer) ~= "number" or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
     return
   end
   
@@ -603,7 +630,7 @@ end
 
 -- Function to select chat from list
 function M.select_chat_from_list()
-  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+  if not config.chat_selection_buffer or type(config.chat_selection_buffer) ~= "number" or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
     vim.notify("Chat selection buffer not available", vim.log.levels.ERROR)
     return
   end
@@ -624,13 +651,15 @@ function M.select_chat_from_list()
         -- Update the display to show the selection
         M.display_chat_list()
         
-        -- Close the selection window and open the chat window
+        -- Close the selection window
         if vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
           vim.cmd("close")
+          config.chat_selection_buffer = nil -- Clear the buffer reference
         end
         
-        -- Open the chat window
-        M.toggle_invisible_chat()
+        -- Open the chat in two-column UI
+        config.current_chat_id = chat.id
+        M.create_chat_buffer_with_layout(chat.id)
       end
     end
   end
@@ -638,7 +667,7 @@ end
 
 -- Function to delete chat from list
 function M.delete_chat_from_list()
-  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+  if not config.chat_selection_buffer or type(config.chat_selection_buffer) ~= "number" or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
     vim.notify("Chat selection buffer not available", vim.log.levels.ERROR)
     return
   end
@@ -676,138 +705,67 @@ function M.create_new_chat_from_list()
     local chat_id = storage.create_chat(chat_name)
     if chat_id then
       vim.notify("Created new chat: " .. chat_name, vim.log.levels.INFO)
+      
+      -- Update the display to show the new chat
       M.display_chat_list()
       
-      -- Close the selection window and open the chat window
-      if vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+      -- Close the selection window and open the new chat in two-column UI
+      if config.chat_selection_buffer and type(config.chat_selection_buffer) == "number" and vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
         vim.cmd("close")
+        config.chat_selection_buffer = nil -- Clear the buffer reference
       end
       
-      -- Open the chat window
-      M.toggle_invisible_chat()
+      -- Set the new chat as current and open in two-column UI
+      config.current_chat_id = chat_id
+      M.create_chat_buffer_with_layout(chat_id)
     else
       vim.notify("Failed to create chat: " .. chat_name, vim.log.levels.ERROR)
     end
   end
 end
 
+-- OLD FUNCTION REMOVED - REPLACED BY 2-COLUMN SYSTEM
 -- Function to create custom chat buffer UI
-local function create_custom_chat_buffer()
-  if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
-    -- If buffer exists, just show it
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_get_buf(win) == config.chat_buffer then
-        vim.api.nvim_set_current_win(win)
-        return
-      end
-    end
-    -- Buffer exists but not visible, open it in a new window
-    vim.cmd("botright split")
-    vim.api.nvim_win_set_buf(0, config.chat_buffer)
-    return
-  end
-  
-  -- Create new buffer
-  config.chat_buffer = vim.api.nvim_create_buf(false, true) -- not listed, scratch
-  
-  vim.api.nvim_buf_set_option(config.chat_buffer, "buftype", "nofile")
-  vim.api.nvim_buf_set_option(config.chat_buffer, "bufhidden", "hide")
-  vim.api.nvim_buf_set_option(config.chat_buffer, "swapfile", false)
-  vim.api.nvim_buf_set_option(config.chat_buffer, "modifiable", true)
-  vim.api.nvim_buf_set_option(config.chat_buffer, "filetype", "qwen_chat")
-  
-  -- Open in a new window
-  vim.cmd("botright vnew")
-  vim.api.nvim_win_set_buf(0, config.chat_buffer)
-  vim.cmd("setlocal wrap")
-  vim.cmd("setlocal linebreak")
-  vim.cmd("setlocal nospell")
-  
-  -- Add buffer mappings for chat and branch management
-  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', 'q', '<Cmd>close<CR>', {
-    nowait = true, 
-    noremap = true, 
-    silent = true,
-    desc = "Close Qwen chat window"
-  })
-  
-  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qn', '<Cmd>lua require("qwen_code").switch_to_chat_list()<CR>', {
-    nowait = true, 
-    noremap = true, 
-    silent = true,
-    desc = "Switch to chat list"
-  })
-  
-  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qb', '<Cmd>lua require("qwen_code").create_branch_in_current_chat()<CR>', {
-    nowait = true, 
-    noremap = true, 
-    silent = true,
-    desc = "Create new branch in current chat"
-  })
-  
-  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qB', '<Cmd>lua require("qwen_code").switch_branch_in_current_chat()<CR>', {
-    nowait = true, 
-    noremap = true, 
-    silent = true,
-    desc = "Switch branch in current chat"
-  })
-  
-  -- Display initial chat history if any
-  M.display_chat_history()
-end
+-- This function is deprecated in favor of the 2-column system
+-- Use create_chat_buffer_with_layout() instead
 
+-- OLD FUNCTION REMOVED - REPLACED BY 2-COLUMN SYSTEM
 -- Function to display chat history in custom buffer
-function M.display_chat_history()
-  if not config.chat_buffer or not vim.api.nvim_buf_is_valid(config.chat_buffer) then
-    return
+-- This function is deprecated in favor of the 2-column system
+-- Use M.display_chat_conversations() and M.display_conversation_response() instead
+
+-- Function to capture and store current file state before a conversation
+local function capture_file_state_before_conversation(chat_id)
+  -- In a real implementation, this would store the current file state
+  -- associated with the chat for later diff comparison
+  local chat = config.chats[chat_id]
+  if chat then
+    if not chat.file_states then
+      chat.file_states = {}
+    end
+    
+    -- Store a timestamp reference for the current file state
+    local state_id = os.date("%Y%m%d_%H%M%S") .. "_" .. math.random(1000, 9999)
+    chat.file_states[state_id] = {
+      timestamp = os.date('%Y-%m-%d %H:%M:%S'),
+      -- In a real implementation, we would store actual file contents here
+    }
+    return state_id
   end
-  
-  local chat = storage.get_current_chat()
-  if not chat then
-    -- Create a default chat if none exists
-    storage.create_chat()
-    chat = storage.get_current_chat()
-  end
-  
-  -- Clear buffer
-  local lines = {}
-  local chat_name = chat and chat.name or "No Chat Selected"
-  local branch_name = chat and chat.current_branch or "main"
-  table.insert(lines, "# Qwen Chat: " .. chat_name .. " | Branch: " .. branch_name)
-  table.insert(lines, "")
-  
-  -- Add instructions
-  table.insert(lines, "-- Press <leader>qn to switch to chat list")
-  table.insert(lines, "-- Press <leader>qb to create new branch")  
-  table.insert(lines, "-- Press <leader>qB to switch branch")
-  table.insert(lines, "")
-  
-  -- Display chat history
-  local history = storage.get_current_chat_history()
-  for _, entry in ipairs(history) do
-    table.insert(lines, "> " .. entry.prompt)
-    table.insert(lines, "")
-    table.insert(lines, entry.response)
-    table.insert(lines, "")
-    table.insert(lines, "--- [" .. entry.timestamp .. "]")
-    table.insert(lines, "")
-  end
-  
-  vim.api.nvim_buf_set_option(config.chat_buffer, "modifiable", true)
-  vim.api.nvim_buf_set_lines(config.chat_buffer, 0, -1, false, lines)
-  vim.api.nvim_buf_set_option(config.chat_buffer, "modifiable", false)
-  
-  -- Scroll to bottom
-  vim.api.nvim_win_set_cursor(0, {#lines, 0})
+  return nil
 end
 
 -- Function to add message to current chat history
 local function add_to_current_chat_history(prompt, response)
+  -- Capture file state before the conversation
+  local state_before = capture_file_state_before_conversation(config.current_chat_id)
+  
+  -- Add message to the current chat's history
   local message_id = storage.add_message_to_current_chat(prompt, response)
   
-  -- Update the chat buffer if it exists
-  if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
-    M.display_chat_history()
+  -- For the new 2-column UI, we need to update the left column to show the new conversation
+  if config.current_chat_id and config.chat_buffers[config.current_chat_id] then
+    M.display_chat_conversations(config.current_chat_id)
   end
   
   return message_id
@@ -868,13 +826,334 @@ function M.switch_branch_in_current_chat()
   end)
 end
 
+-- Function to create a new chat buffer with 2-column layout and input window
+function M.create_chat_buffer_with_layout(chat_id)
+  -- Create the left column (conversation list)
+  local left_buf = vim.api.nvim_create_buf(false, true) -- not listed, scratch
+  
+  vim.api.nvim_buf_set_option(left_buf, "buftype", "nofile")
+  vim.api.nvim_buf_set_option(left_buf, "bufhidden", "hide")
+  vim.api.nvim_buf_set_option(left_buf, "swapfile", false)
+  vim.api.nvim_buf_set_option(left_buf, "modifiable", false)
+  vim.api.nvim_buf_set_option(left_buf, "filetype", "qwen_chat_list")
+  
+  -- Create the right column (content display)
+  local right_buf = vim.api.nvim_create_buf(false, true) -- not listed, scratch
+  
+  vim.api.nvim_buf_set_option(right_buf, "buftype", "nofile")
+  vim.api.nvim_buf_set_option(right_buf, "bufhidden", "hide")
+  vim.api.nvim_buf_set_option(right_buf, "swapfile", false)
+  vim.api.nvim_buf_set_option(right_buf, "modifiable", true)  -- Users can edit content
+  vim.api.nvim_buf_set_option(right_buf, "filetype", "qwen_chat_content")
+  
+  -- Create the bottom input window
+  local input_buf = vim.api.nvim_create_buf(false, true) -- not listed, scratch
+  
+  vim.api.nvim_buf_set_option(input_buf, "buftype", "prompt")
+  vim.api.nvim_buf_set_option(input_buf, "bufhidden", "hide")
+  vim.api.nvim_buf_set_option(input_buf, "swapfile", false)
+  vim.api.nvim_buf_set_option(input_buf, "modifiable", true)
+  vim.api.nvim_buf_set_option(input_buf, "filetype", "qwen_input")
+  
+  -- Create a new tabpage for the chat
+  vim.cmd("tabnew")
+  
+  -- First create the left and right panels side by side
+  vim.cmd("botright 30vsplit")
+  vim.api.nvim_win_set_buf(0, left_buf)
+  
+  vim.cmd("vertical resize 30")
+  vim.cmd("vsplit")
+  vim.api.nvim_win_set_buf(0, right_buf)
+  vim.cmd("vertical resize 50")
+  
+  -- Now split the entire layout horizontally to add the input window at the bottom
+  vim.cmd("wincmd t")  -- Go to the top-left window
+  vim.cmd("wincmd J")  -- Move current window to the bottom (this combines the top area with input area)
+  
+  -- Now we need to create the bottom input window
+  vim.cmd("botright 3split")  -- Create a 3-line bottom split for input
+  vim.api.nvim_win_set_buf(0, input_buf)
+  
+  -- Store buffer references
+  config.chat_buffers[chat_id] = {
+    left = left_buf,
+    right = right_buf,
+    input = input_buf
+  }
+  
+  -- Set keymaps for left column
+  vim.api.nvim_buf_set_keymap(left_buf, 'n', '<CR>', '<Cmd>lua require("qwen_code").select_conversation_from_left_column()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Select conversation from left column"
+  })
+  
+  vim.api.nvim_buf_set_keymap(left_buf, 'n', 'q', '<Cmd>close<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Close chat window"
+  })
+  
+  -- Add buffer mappings for chat and branch management
+  vim.api.nvim_buf_set_keymap(right_buf, 'n', '<leader>qn', '<Cmd>lua require("qwen_code").switch_to_chat_list()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Switch to chat list"
+  })
+  
+  vim.api.nvim_buf_set_keymap(right_buf, 'n', '<leader>qb', '<Cmd>lua require("qwen_code").create_branch_in_current_chat()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Create new branch in current chat"
+  })
+  
+  vim.api.nvim_buf_set_keymap(right_buf, 'n', '<leader>qB', '<Cmd>lua require("qwen_code").switch_branch_in_current_chat()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Switch branch in current chat"
+  })
+  
+  -- Add buffer mappings for input window
+  vim.api.nvim_buf_set_keymap(input_buf, 'n', '<CR>', '<Cmd>lua require("qwen_code").send_input_from_bottom_window()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Send input from bottom window"
+  })
+  
+  vim.api.nvim_buf_set_keymap(input_buf, 'i', '<CR>', '<C-o>:lua require("qwen_code").send_input_from_bottom_window()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Send input from bottom window"
+  })
+  
+  vim.api.nvim_buf_set_keymap(input_buf, 'n', '<C-c>', '<Cmd>lua vim.api.nvim_buf_set_lines(0, 0, -1, false, {""})<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Clear input window"
+  })
+  
+  -- Load initial content
+  M.display_chat_conversations(chat_id)
+  
+  -- Initialize the input buffer with a prompt
+  vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, {"Enter your prompt here..."})
+  vim.api.nvim_buf_call(input_buf, function()
+    vim.cmd("startinsert")
+  end)
+  
+  return left_buf, right_buf, input_buf
+end
+
+-- Function to display chat conversations in left column
+function M.display_chat_conversations(chat_id)
+  local chat = config.chats[chat_id]
+  if not chat then return end
+  
+  local buffers = config.chat_buffers[chat_id]
+  if not buffers or not vim.api.nvim_buf_is_valid(buffers.left) then return end
+  
+  local lines = {"# " .. chat.name, ""}
+  
+  -- Get the current branch to display conversations from
+  local branch_id = config.current_branch_id or chat.current_branch or "main"
+  local branch = chat.branches[branch_id]
+  if not branch then return end
+  
+  -- Add conversation previews to the left column
+  for i, msg in ipairs(branch.history) do
+    -- Extract first few words of the prompt for display
+    -- Replace any newlines with spaces to prevent buffer line errors
+    local clean_prompt = string.gsub(msg.prompt, "\n", " ")
+    local preview = clean_prompt:sub(1, 50)  -- Take first 50 characters
+    if #clean_prompt > 50 then
+      preview = preview .. "..."
+    end
+    
+    table.insert(lines, string.format("[%d] %s", i, preview))
+  end
+  
+  if #branch.history == 0 then
+    table.insert(lines, "No conversations yet")
+  end
+  
+  vim.api.nvim_buf_set_option(buffers.left, "modifiable", true)
+  vim.api.nvim_buf_set_lines(buffers.left, 0, -1, false, lines)
+  vim.api.nvim_buf_set_option(buffers.left, "modifiable", false)
+end
+
+-- Function to select conversation from left column
+function M.select_conversation_from_left_column()
+  local chat_id = config.current_chat_id
+  if not chat_id then
+    vim.notify("No active chat", vim.log.levels.WARN)
+    return
+  end
+  
+  local chat = config.chats[chat_id]
+  if not chat then return end
+  
+  local buffers = config.chat_buffers[chat_id]
+  if not buffers or not vim.api.nvim_buf_is_valid(buffers.left) then return end
+  
+  local current_line = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(buffers.left, 0, -1, false)
+  
+  -- Skip header lines and find the selected conversation
+  if current_line > 2 then  -- Skip "# Chat Name" and blank line
+    local line_content = lines[current_line]
+    local conv_num = line_content:match("%[([%d]+)%]")
+    
+    if conv_num then
+      local idx = tonumber(conv_num)
+      local branch_id = config.current_branch_id or chat.current_branch or "main"
+      local branch = chat.branches[branch_id]
+      
+      if branch and branch.history[idx] then
+        local selected_msg = branch.history[idx]
+        M.display_conversation_response(chat_id, idx, selected_msg)
+      end
+    end
+  end
+end
+
+-- Function to display conversation response in right column
+function M.display_conversation_response(chat_id, index, message)
+  local chat = config.chats[chat_id]
+  if not chat then return end
+  
+  local buffers = config.chat_buffers[chat_id]
+  if not buffers or not vim.api.nvim_buf_is_valid(buffers.right) then return end
+  
+  local lines = {"# Conversation " .. index, ""}
+  table.insert(lines, "> " .. message.prompt)
+  table.insert(lines, "")
+  table.insert(lines, message.response)
+  table.insert(lines, "")
+  
+  -- Check if there's any diff from this interaction to display
+  local diff_output = get_diff_for_conversation(chat_id, index, message)
+  if diff_output and diff_output ~= "" then
+    table.insert(lines, "# File Changes:")
+    table.insert(lines, "")
+    for line in diff_output:gmatch("[^\r\n]+") do
+      table.insert(lines, line)
+    end
+    table.insert(lines, "")
+  end
+  
+  vim.api.nvim_buf_set_option(buffers.right, "modifiable", true)
+  vim.api.nvim_buf_set_lines(buffers.right, 0, -1, false, lines)
+  vim.api.nvim_buf_set_option(buffers.right, "modifiable", true)  -- Keep modifiable for user edits
+end
+
+-- Function to store diff after a conversation
+local function store_diff_after_conversation(chat_id, conversation_index, diff_output)
+  local chat = config.chats[chat_id]
+  if chat and chat.branches[chat.current_branch] then
+    local branch = chat.branches[chat.current_branch]
+    if branch.history[conversation_index] then
+      branch.history[conversation_index].diff = diff_output
+    end
+  end
+end
+
+-- Function to send input from bottom window
+function M.send_input_from_bottom_window()
+  -- Find the current chat ID that corresponds to the active input window
+  local current_input_buf = vim.api.nvim_get_current_buf()
+  local chat_id = nil
+  
+  for id, buffers in pairs(config.chat_buffers) do
+    if buffers.input == current_input_buf then
+      chat_id = id
+      break
+    end
+  end
+  
+  if not chat_id then
+    vim.notify("No active chat found for input", vim.log.levels.ERROR)
+    return
+  end
+  
+  -- Get the input text
+  local lines = vim.api.nvim_buf_get_lines(current_input_buf, 0, -1, false)
+  local input_text = table.concat(lines, "\n"):gsub("^%s+", ""):gsub("%s+$", "") -- trim
+  
+  if input_text == "" or input_text == "Enter your prompt here..." then
+    vim.notify("Please enter a valid prompt", vim.log.levels.WARN)
+    return
+  end
+  
+  -- Clear the input buffer
+  vim.api.nvim_buf_set_lines(current_input_buf, 0, -1, false, {""})
+  
+  -- Add the prompt to the chat history
+  local msg_index = add_to_current_chat_history(input_text, "Processing...")
+  
+  -- Execute the qwen CLI prompt command asynchronously
+  -- Build command as a table to avoid shell parsing issues
+  local cmd = {config.qwen_cli_path, "prompt", input_text}
+  execute_qwen_cmd_async(cmd, function(output)
+    -- Update the response for the conversation
+    local chat = storage.get_current_chat()
+    if chat then
+      local branch = chat.branches[chat.current_branch]
+      if branch and branch.history[msg_index] then
+        local last_msg = branch.history[msg_index]
+        if last_msg.prompt == input_text then
+          last_msg.response = output or "No response received"
+          
+          -- Get diff after the interaction
+          execute_qwen_cmd_async(config.qwen_cli_path .. " diff", function(diff_output)
+            if diff_output then
+              last_msg.diff = diff_output
+              store_diff_after_conversation(config.current_chat_id, msg_index, diff_output)
+            end
+            
+            storage.save_chats()  -- Save the updated response and diff
+            -- Update the left column to reflect the updated conversation
+            if config.chat_buffers[config.current_chat_id] then
+              M.display_chat_conversations(config.current_chat_id)
+            end
+          end)
+        end
+      end
+    end
+  end)
+end
+
+-- Helper function to get diff for a specific conversation
+local function get_diff_for_conversation(chat_id, index, message)
+  -- Return the diff stored with this conversation if it exists
+  local chat = config.chats[chat_id]
+  if chat and chat.branches[chat.current_branch] then
+    local branch = chat.branches[chat.current_branch]
+    if branch.history[index] and branch.history[index].diff then
+      return branch.history[index].diff
+    end
+  end
+  return ""
+end
+
 -- Function to switch to chat list window
 function M.switch_to_chat_list()
-  -- Close the current chat window
-  if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_get_buf(win) == config.chat_buffer then
-        vim.api.nvim_win_close(win, true)
+  -- Close all chat buffers
+  for chat_id, buffers in pairs(config.chat_buffers) do
+    if buffers and buffers.left and vim.api.nvim_buf_is_valid(buffers.left) then
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        if buf == buffers.left or buf == buffers.right then
+          pcall(vim.api.nvim_win_close, win, true) -- Use pcall to avoid errors if window already closed
+        end
       end
     end
   end
@@ -941,19 +1220,34 @@ end
 -- Function to send prompt in invisible mode
 function M.send_prompt_invisible(prompt)
   -- Add user prompt to current chat history with temporary response
-  add_to_current_chat_history(prompt, "Processing...")
+  local msg_index = add_to_current_chat_history(prompt, "Processing...")
   
   -- Execute the qwen CLI prompt command asynchronously
-  local cmd = string.format("%s prompt '%s'", config.qwen_cli_path, prompt:gsub("'", "'\"'\"'"))
+  local cmd = {config.qwen_cli_path, "prompt", prompt}
   execute_qwen_cmd_async(cmd, function(output)
     -- Update the last entry in current chat history with the actual response
     local chat = storage.get_current_chat()
-    if chat and #chat.history > 0 then
-      local last_msg = chat.history[#chat.history]
-      if last_msg.prompt == prompt then
-        last_msg.response = output or "No response received"
-        storage.save_chats()  -- Save the updated response
-        M.display_chat_history()
+    if chat then
+      local branch = chat.branches[chat.current_branch]
+      if branch and #branch.history > 0 then
+        local last_msg = branch.history[#branch.history]
+        if last_msg.prompt == prompt then
+          last_msg.response = output or "No response received"
+          
+          -- Get diff after the interaction
+          execute_qwen_cmd_async(config.qwen_cli_path .. " diff", function(diff_output)
+            if diff_output then
+              last_msg.diff = diff_output
+              store_diff_after_conversation(config.current_chat_id, #branch.history, diff_output)
+            end
+            
+            storage.save_chats()  -- Save the updated response and diff
+            -- Update the left column to reflect the updated conversation
+            if config.chat_buffers[config.current_chat_id] then
+              M.display_chat_conversations(config.current_chat_id)
+            end
+          end)
+        end
       end
     end
   end)
@@ -962,7 +1256,24 @@ end
 -- Function to toggle invisible mode chat UI
 function M.toggle_invisible_chat()
   if config.invisible_mode then
-    create_custom_chat_buffer()
+    -- Ensure we have a current chat
+    if not config.current_chat_id then
+      if next(config.chats) == nil then
+        storage.create_chat("Default Chat")
+      end
+      -- Set the first available chat as current
+      for chat_id, _ in pairs(config.chats) do
+        config.current_chat_id = chat_id
+        break
+      end
+    end
+    
+    if config.current_chat_id then
+      -- Create the two-column chat UI
+      M.create_chat_buffer_with_layout(config.current_chat_id)
+    else
+      vim.notify("No chat available", vim.log.levels.WARN)
+    end
   else
     -- Close any existing chat buffer
     if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
@@ -992,12 +1303,25 @@ end
 -- Function to toggle terminal window with Qwen chat
 local qwen_terminal_buf = nil
 
+-- Function to toggle terminal window with Qwen chat
+local qwen_terminal_buf = nil
+
 function M.toggle_qwen_chat()
   if config.invisible_mode then
     -- Ensure persistent data is loaded and a chat exists
     if next(config.chats) == nil then
       storage.create_chat("Default Chat")
     end
+    
+    -- Make sure we have a current chat selected
+    if not config.current_chat_id then
+      -- Select the first available chat if none is selected
+      for chat_id, _ in pairs(config.chats) do
+        config.current_chat_id = chat_id
+        break
+      end
+    end
+    
     M.toggle_invisible_chat()
   else
     -- Find and close any existing Qwen chat terminals first to ensure fresh interface
@@ -1146,12 +1470,63 @@ function M.setup(opts)
   end, { desc = "Qwen Code: Show chat list" })
   vim.api.nvim_create_user_command("QwenNewChat", function(opts)
     if opts.args and opts.args ~= "" then
-      storage.create_chat(opts.args)
+      local chat_id = storage.create_chat(opts.args)
       vim.notify("Created new chat: " .. opts.args, vim.log.levels.INFO)
+      
+      -- If in invisible mode, open the new chat in the two-column UI
+      if config.invisible_mode then
+        config.current_chat_id = chat_id
+        create_chat_buffer_with_layout(chat_id)
+      end
     else
       M.create_new_chat_from_list()
     end
   end, { nargs = "?", desc = "Qwen Code: Create new chat" })
+  
+  -- New command to open current chat in two-column UI
+  vim.api.nvim_create_user_command("QwenOpenChat", function(opts)
+    if config.current_chat_id then
+      M.create_chat_buffer_with_layout(config.current_chat_id)
+    else
+      vim.notify("No active chat. Create a new chat first.", vim.log.levels.WARN)
+    end
+  end, { desc = "Qwen Code: Open current chat in two-column UI" })
+  
+  -- Command to create a new branch in the current chat
+  vim.api.nvim_create_user_command("QwenNewBranch", function(opts)
+    local branch_name = opts.args ~= "" and opts.args or nil
+    if config.current_chat_id then
+      local branch_id = storage.create_branch_in_current_chat(branch_name)
+      if branch_id then
+        vim.notify("Created new branch in current chat", vim.log.levels.INFO)
+      else
+        vim.notify("Failed to create branch", vim.log.levels.ERROR)
+      end
+    else
+      vim.notify("No active chat to create branch in", vim.log.levels.WARN)
+    end
+  end, { nargs = "?", desc = "Qwen Code: Create new branch in current chat" })
+  
+  -- Command to list branches in current chat
+  vim.api.nvim_create_user_command("QwenListBranches", function(opts)
+    if config.current_chat_id then
+      local branches = storage.get_current_chat_branches()
+      if #branches > 0 then
+        local branch_list = {}
+        for _, branch in ipairs(branches) do
+          table.insert(branch_list, branch.name .. " (" .. branch.id:sub(1, 8) .. ")")
+        end
+        print("Branches in current chat:")
+        for _, branch_info in ipairs(branch_list) do
+          print("- " .. branch_info)
+        end
+      else
+        print("No branches in current chat")
+      end
+    else
+      vim.notify("No active chat", vim.log.levels.WARN)
+    end
+  end, { desc = "Qwen Code: List branches in current chat" })
 end
 
 return M
