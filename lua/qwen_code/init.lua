@@ -3,13 +3,219 @@ local M = {}
 -- Configuration options
 local config = {
   qwen_cli_path = "qwen",
-  chat_branches = {},
-  current_branch = "main",
   invisible_mode = false, -- New option for invisible mode
-  chat_history = {}, -- Track chat history
+  -- New configuration for multiple chats with persistence
+  chats = {}, -- List of chats
+  current_chat_id = nil, -- ID of current active chat
   chat_buffer = nil, -- Buffer for custom chat UI
   input_buffer = nil, -- Buffer for input in invisible mode
+  chat_selection_buffer = nil, -- Buffer for chat selection
+  storage_path = vim.fn.stdpath('data') .. '/qwen_chats.json', -- Path for persistent storage
 }
+
+-- Persistent storage functions
+local storage = {}
+
+-- Function to save chats to persistent storage
+function storage.save_chats()
+  local file = io.open(config.storage_path, 'w')
+  if file then
+    local serialized = vim.fn.json_encode(config.chats)
+    file:write(serialized)
+    file:close()
+    return true
+  else
+    vim.notify("Failed to save chats to " .. config.storage_path, vim.log.levels.ERROR)
+    return false
+  end
+end
+
+-- Function to load chats from persistent storage
+function storage.load_chats()
+  local file = io.open(config.storage_path, 'r')
+  if file then
+    local content = file:read('*a')
+    file:close()
+    
+    if content and content ~= '' then
+      local success, data = pcall(vim.fn.json_decode, content)
+      if success and data then
+        config.chats = data
+        return true
+      else
+        vim.notify("Failed to parse chat data from " .. config.storage_path, vim.log.levels.ERROR)
+        return false
+      end
+    end
+  end
+  return false
+end
+
+-- Function to create a new chat
+function storage.create_chat(name)
+  local chat_id = os.date("%Y%m%d_%H%M%S") .. "_" .. math.random(1000, 9999)
+  local chat_name = name or "Chat " .. os.date("%Y-%m-%d %H:%M:%S")
+  
+  config.chats[chat_id] = {
+    id = chat_id,
+    name = chat_name,
+    created_at = os.date('%Y-%m-%d %H:%M:%S'),
+    history = {}, -- Chat history
+    branches = { -- Chat-specific branches
+      main = {
+        id = "main",
+        name = "main",
+        history = {},
+        created_at = os.date('%Y-%m-%d %H:%M:%S'),
+        parent = nil
+      }
+    },
+    current_branch = "main"
+  }
+  
+  config.current_chat_id = chat_id
+  storage.save_chats()
+  return chat_id
+end
+
+-- Function to delete a chat
+function storage.delete_chat(chat_id)
+  if config.chats[chat_id] then
+    config.chats[chat_id] = nil
+    if config.current_chat_id == chat_id then
+      config.current_chat_id = nil
+      -- Set to another chat if available
+      for id, _ in pairs(config.chats) do
+        config.current_chat_id = id
+        break
+      end
+    end
+    storage.save_chats()
+    return true
+  end
+  return false
+end
+
+-- Function to get all chat IDs
+function storage.get_chat_list()
+  local chat_list = {}
+  for id, chat in pairs(config.chats) do
+    table.insert(chat_list, {id = id, name = chat.name, created_at = chat.created_at})
+  end
+  return chat_list
+end
+
+-- Function to get current chat
+function storage.get_current_chat()
+  if config.current_chat_id and config.chats[config.current_chat_id] then
+    return config.chats[config.current_chat_id]
+  end
+  return nil
+end
+
+-- Function to switch to a chat
+function storage.switch_chat(chat_id)
+  if config.chats[chat_id] then
+    config.current_chat_id = chat_id
+    return true
+  end
+  return false
+end
+
+-- Function to add message to current chat
+function storage.add_message_to_current_chat(prompt, response)
+  local chat = storage.get_current_chat()
+  if not chat then
+    -- Create a default chat if none exists
+    storage.create_chat()
+    chat = storage.get_current_chat()
+  end
+  
+  if chat then
+    local message = {
+      id = os.date("%Y%m%d_%H%M%S") .. "_" .. math.random(1000, 9999),
+      prompt = prompt,
+      response = response or "Processing...",
+      timestamp = os.date('%Y-%m-%d %H:%M:%S'),
+      branch = chat.current_branch
+    }
+    
+    table.insert(chat.history, message)
+    
+    -- Also add to the current branch's history
+    if chat.branches[chat.current_branch] then
+      table.insert(chat.branches[chat.current_branch].history, message)
+    end
+    
+    storage.save_chats()
+    return message.id
+  end
+  
+  return nil
+end
+
+-- Function to get current chat history
+function storage.get_current_chat_history()
+  local chat = storage.get_current_chat()
+  if chat then
+    if chat.branches[chat.current_branch] then
+      return chat.branches[chat.current_branch].history
+    else
+      return chat.history
+    end
+  end
+  return {}
+end
+
+-- Function to create a new branch in current chat
+function storage.create_branch_in_current_chat(name)
+  local chat = storage.get_current_chat()
+  if not chat then return nil end
+  
+  local branch_name = name or "branch_" .. os.date("%H%M%S")
+  local branch_id = os.date("%Y%m%d_%H%M%S") .. "_" .. math.random(1000, 9999)
+  
+  -- Copy messages from current branch to the new branch
+  local source_branch = chat.branches[chat.current_branch] or {history = {}}
+  local new_history = {}
+  for _, msg in ipairs(source_branch.history) do
+    table.insert(new_history, vim.deepcopy(msg))
+  end
+  
+  chat.branches[branch_id] = {
+    id = branch_id,
+    name = branch_name,
+    history = new_history,
+    created_at = os.date('%Y-%m-%d %H:%M:%S'),
+    parent = chat.current_branch
+  }
+  
+  storage.save_chats()
+  return branch_id
+end
+
+-- Function to switch branch in current chat
+function storage.switch_branch_in_current_chat(branch_id)
+  local chat = storage.get_current_chat()
+  if chat and chat.branches[branch_id] then
+    chat.current_branch = branch_id
+    return true
+  end
+  return false
+end
+
+-- Function to get current chat's branches
+function storage.get_current_chat_branches()
+  local chat = storage.get_current_chat()
+  if chat then
+    local branches = {}
+    for id, branch in pairs(chat.branches) do
+      table.insert(branches, {id = id, name = branch.name, created_at = branch.created_at})
+    end
+    return branches
+  end
+  return {}
+end
 
 -- Function to execute Qwen CLI command
 local function execute_qwen_cmd(cmd, callback)
@@ -179,79 +385,21 @@ function M.send_visual_selection_to_qwen()
   vim.api.nvim_buf_set_lines(0, 0, 0, false, {"Edit the content below and then run :SendToQwen"})
 end
 
--- Function to branch current Qwen chat
+-- Function to branch current Qwen chat (DEPRECATED - use per-chat branches)
 function M.branch_chat(name)
-  local branch_name = name or os.date("branch_%Y%m%d_%H%M%S")
-  
-  -- Store the current branch state before creating a new one
-  local previous_branch = config.current_branch
-  local previous_branch_data = config.chat_branches[previous_branch]
-  
-  -- Store the current chat context
-  config.chat_branches[branch_name] = {
-    name = branch_name,
-    timestamp = os.time(),
-    parent_branch = previous_branch, -- Track which branch this was created from
-    previous_branch_data = previous_branch_data  -- Store the previous branch's data
-  }
-  
-  config.current_branch = branch_name
-  vim.notify("Created and switched to chat branch: " .. branch_name, vim.log.levels.INFO)
+  vim.notify("This function is deprecated. Use per-chat branches with <leader>qb in chat window.", vim.log.levels.WARN)
+  return M.create_branch_in_current_chat(name)
 end
 
--- Function to list available chat branches
+-- Function to list available chat branches (DEPRECATED - use per-chat branches)
 function M.list_chat_branches()
-  local branches = {}
-  for name, _ in pairs(config.chat_branches) do
-    table.insert(branches, name)
-  end
-  return branches
+  return storage.get_current_chat_branches()
 end
 
--- Function to switch to a different chat branch
+-- Function to switch to a different chat branch (DEPRECATED - use per-chat branches)
 function M.switch_chat_branch(name)
-  if not name or name == "" then
-    local branches = M.list_chat_branches()
-    if #branches == 0 then
-      vim.notify("No chat branches available", vim.log.levels.INFO)
-      return
-    end
-    
-    vim.ui.select(branches, {
-      prompt = "Select chat branch to switch to:",
-    }, function(choice)
-      if choice then
-        -- Store the current branch state before switching
-        local previous_branch = config.current_branch
-        local previous_branch_data = config.chat_branches[previous_branch]
-        
-        -- Update the branch data to include where we're coming from
-        if config.chat_branches[choice] then
-          config.chat_branches[choice].previous_branch = previous_branch
-          config.chat_branches[choice].previous_branch_data = previous_branch_data
-        end
-        
-        config.current_branch = choice
-        vim.notify("Switched to chat branch: " .. choice, vim.log.levels.INFO)
-      end
-    end)
-    return
-  end
-  
-  if config.chat_branches[name] then
-    -- Store the current branch state before switching
-    local previous_branch = config.current_branch
-    local previous_branch_data = config.chat_branches[previous_branch]
-    
-    -- Update the target branch data to include where we're coming from
-    config.chat_branches[name].previous_branch = previous_branch
-    config.chat_branches[name].previous_branch_data = previous_branch_data
-    
-    config.current_branch = name
-    vim.notify("Switched to chat branch: " .. name, vim.log.levels.INFO)
-  else
-    vim.notify("Chat branch '" .. name .. "' does not exist", vim.log.levels.WARN)
-  end
+  vim.notify("This function is deprecated. Use per-chat branches with <leader>qB in chat window.", vim.log.levels.WARN)
+  return M.switch_branch_in_current_chat()
 end
 
 -- Function to merge a branch into the current branch
@@ -361,6 +509,188 @@ function M.create_checkpoint_and_branch(checkpoint_name, branch_name)
   end)
 end
 
+-- Function to create chat selection window
+local function create_chat_selection_window()
+  if config.chat_selection_buffer and vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+    -- If buffer exists, just show it
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_buf(win) == config.chat_selection_buffer then
+        vim.api.nvim_set_current_win(win)
+        return
+      end
+    end
+    -- Buffer exists but not visible, open it in a new window
+    vim.cmd("botright split")
+    vim.api.nvim_win_set_buf(0, config.chat_selection_buffer)
+    return
+  end
+  
+  -- Create new chat selection buffer
+  config.chat_selection_buffer = vim.api.nvim_create_buf(false, true) -- not listed, scratch
+  
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "buftype", "nofile")
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "bufhidden", "hide")
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "swapfile", false)
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "modifiable", true)
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "filetype", "qwen_chats")
+  
+  -- Open in a new window
+  vim.cmd("botright 20vsplit")
+  vim.api.nvim_win_set_buf(0, config.chat_selection_buffer)
+  vim.cmd("setlocal wrap")
+  vim.cmd("setlocal linebreak")
+  vim.cmd("setlocal nospell")
+  vim.cmd("setlocal cursorline") -- Highlight current line
+  
+  -- Add buffer mappings for chat selection
+  vim.api.nvim_buf_set_keymap(config.chat_selection_buffer, 'n', '<CR>', '<Cmd>lua require("qwen_code").select_chat_from_list()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Select chat from list"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_selection_buffer, 'n', 'd', '<Cmd>lua require("qwen_code").delete_chat_from_list()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Delete selected chat"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_selection_buffer, 'n', 'n', '<Cmd>lua require("qwen_code").create_new_chat_from_list()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Create new chat"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_selection_buffer, 'n', 'q', '<Cmd>close<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Close chat selection window"
+  })
+  
+  -- Display chat list
+  M.display_chat_list()
+end
+
+-- Function to display chat list in selection buffer
+function M.display_chat_list()
+  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+    return
+  end
+  
+  local lines = {"# Qwen Chats", ""}
+  local chats = storage.get_chat_list()
+  
+  for i, chat in ipairs(chats) do
+    local marker = " "
+    if config.current_chat_id == chat.id then
+      marker = "*"
+    end
+    table.insert(lines, string.format("%s %d. %s [%s]", marker, i, chat.name, chat.id:sub(1, 8)))
+  end
+  
+  if #chats == 0 then
+    table.insert(lines, "No chats available. Press 'n' to create a new chat.")
+  end
+  
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "modifiable", true)
+  vim.api.nvim_buf_set_lines(config.chat_selection_buffer, 0, -1, false, lines)
+  vim.api.nvim_buf_set_option(config.chat_selection_buffer, "modifiable", false)
+end
+
+-- Function to select chat from list
+function M.select_chat_from_list()
+  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+    vim.notify("Chat selection buffer not available", vim.log.levels.ERROR)
+    return
+  end
+  
+  local current_line = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(config.chat_selection_buffer, 0, -1, false)
+  
+  if current_line > 2 and current_line <= #lines then -- Skip header lines
+    local line_content = lines[current_line]
+    local chats = storage.get_chat_list()
+    
+    if current_line - 2 <= #chats then
+      local chat = chats[current_line - 2]
+      if chat then
+        storage.switch_chat(chat.id)
+        vim.notify("Switched to chat: " .. chat.name, vim.log.levels.INFO)
+        
+        -- Update the display to show the selection
+        M.display_chat_list()
+        
+        -- Close the selection window and open the chat window
+        if vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+          vim.cmd("close")
+        end
+        
+        -- Open the chat window
+        M.toggle_invisible_chat()
+      end
+    end
+  end
+end
+
+-- Function to delete chat from list
+function M.delete_chat_from_list()
+  if not config.chat_selection_buffer or not vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+    vim.notify("Chat selection buffer not available", vim.log.levels.ERROR)
+    return
+  end
+  
+  local current_line = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(config.chat_selection_buffer, 0, -1, false)
+  
+  if current_line > 2 and current_line <= #lines then -- Skip header lines
+    local line_content = lines[current_line]
+    local chats = storage.get_chat_list()
+    
+    if current_line - 2 <= #chats then
+      local chat = chats[current_line - 2]
+      if chat then
+        -- Confirm deletion
+        local choice = vim.fn.confirm("Delete chat '" .. chat.name .. "'?", "&Yes\n&No", 2)
+        if choice == 1 then
+          if storage.delete_chat(chat.id) then
+            vim.notify("Chat deleted: " .. chat.name, vim.log.levels.INFO)
+            M.display_chat_list()
+          else
+            vim.notify("Failed to delete chat: " .. chat.name, vim.log.levels.ERROR)
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Function to create new chat from list
+function M.create_new_chat_from_list()
+  -- Prompt for chat name
+  local chat_name = vim.fn.input("Enter chat name: ", "New Chat " .. os.date("%Y-%m-%d %H:%M:%S"))
+  if chat_name ~= "" then
+    local chat_id = storage.create_chat(chat_name)
+    if chat_id then
+      vim.notify("Created new chat: " .. chat_name, vim.log.levels.INFO)
+      M.display_chat_list()
+      
+      -- Close the selection window and open the chat window
+      if vim.api.nvim_buf_is_valid(config.chat_selection_buffer) then
+        vim.cmd("close")
+      end
+      
+      -- Open the chat window
+      M.toggle_invisible_chat()
+    else
+      vim.notify("Failed to create chat: " .. chat_name, vim.log.levels.ERROR)
+    end
+  end
+end
+
 -- Function to create custom chat buffer UI
 local function create_custom_chat_buffer()
   if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
@@ -393,12 +723,33 @@ local function create_custom_chat_buffer()
   vim.cmd("setlocal linebreak")
   vim.cmd("setlocal nospell")
   
-  -- Add buffer mappings
+  -- Add buffer mappings for chat and branch management
   vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', 'q', '<Cmd>close<CR>', {
     nowait = true, 
     noremap = true, 
     silent = true,
     desc = "Close Qwen chat window"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qn', '<Cmd>lua require("qwen_code").switch_to_chat_list()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Switch to chat list"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qb', '<Cmd>lua require("qwen_code").create_branch_in_current_chat()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Create new branch in current chat"
+  })
+  
+  vim.api.nvim_buf_set_keymap(config.chat_buffer, 'n', '<leader>qB', '<Cmd>lua require("qwen_code").switch_branch_in_current_chat()<CR>', {
+    nowait = true, 
+    noremap = true, 
+    silent = true,
+    desc = "Switch branch in current chat"
   })
   
   -- Display initial chat history if any
@@ -411,18 +762,34 @@ function M.display_chat_history()
     return
   end
   
+  local chat = storage.get_current_chat()
+  if not chat then
+    -- Create a default chat if none exists
+    storage.create_chat()
+    chat = storage.get_current_chat()
+  end
+  
   -- Clear buffer
   local lines = {}
-  table.insert(lines, "# Qwen Chat - Branch: " .. config.current_branch)
+  local chat_name = chat and chat.name or "No Chat Selected"
+  local branch_name = chat and chat.current_branch or "main"
+  table.insert(lines, "# Qwen Chat: " .. chat_name .. " | Branch: " .. branch_name)
+  table.insert(lines, "")
+  
+  -- Add instructions
+  table.insert(lines, "-- Press <leader>qn to switch to chat list")
+  table.insert(lines, "-- Press <leader>qb to create new branch")  
+  table.insert(lines, "-- Press <leader>qB to switch branch")
   table.insert(lines, "")
   
   -- Display chat history
-  for _, entry in ipairs(config.chat_history) do
+  local history = storage.get_current_chat_history()
+  for _, entry in ipairs(history) do
     table.insert(lines, "> " .. entry.prompt)
     table.insert(lines, "")
     table.insert(lines, entry.response)
     table.insert(lines, "")
-    table.insert(lines, "---")
+    table.insert(lines, "--- [" .. entry.timestamp .. "]")
     table.insert(lines, "")
   end
   
@@ -434,20 +801,86 @@ function M.display_chat_history()
   vim.api.nvim_win_set_cursor(0, {#lines, 0})
 end
 
--- Function to add message to chat history
-local function add_to_chat_history(prompt, response)
-  local entry = {
-    prompt = prompt,
-    response = response or "Processing...",
-    timestamp = os.date('%Y-%m-%d %H:%M:%S')
-  }
-  
-  table.insert(config.chat_history, entry)
+-- Function to add message to current chat history
+local function add_to_current_chat_history(prompt, response)
+  local message_id = storage.add_message_to_current_chat(prompt, response)
   
   -- Update the chat buffer if it exists
   if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
     M.display_chat_history()
   end
+  
+  return message_id
+end
+
+-- Function to create a new branch in the current chat
+function M.create_branch_in_current_chat()
+  local chat = storage.get_current_chat()
+  if not chat then
+    vim.notify("No active chat to create branch in", vim.log.levels.WARN)
+    return
+  end
+  
+  local branch_name = vim.fn.input("Enter branch name: ", "Branch " .. os.date("%H:%M:%S"))
+  if branch_name ~= "" then
+    local branch_id = storage.create_branch_in_current_chat(branch_name)
+    if branch_id then
+      vim.notify("Created new branch: " .. branch_name, vim.log.levels.INFO)
+      M.display_chat_history() -- Refresh display to show new branch
+    else
+      vim.notify("Failed to create branch: " .. branch_name, vim.log.levels.ERROR)
+    end
+  end
+end
+
+-- Function to switch branch in current chat
+function M.switch_branch_in_current_chat()
+  local chat = storage.get_current_chat()
+  if not chat then
+    vim.notify("No active chat to switch branch in", vim.log.levels.WARN)
+    return
+  end
+  
+  local branches = storage.get_current_chat_branches()
+  if #branches == 0 then
+    vim.notify("No branches available in current chat", vim.log.levels.INFO)
+    return
+  end
+  
+  -- Create a selection list
+  local branch_list = {}
+  local branch_ids = {}
+  for i, branch in ipairs(branches) do
+    table.insert(branch_list, string.format("%d. %s", i, branch.name))
+    table.insert(branch_ids, branch.id)
+  end
+  
+  vim.ui.select(branch_list, {
+    prompt = "Select branch to switch to:"
+  }, function(choice, idx)
+    if choice and idx then
+      local selected_branch_id = branch_ids[idx]
+      if storage.switch_branch_in_current_chat(selected_branch_id) then
+        vim.notify("Switched to branch: " .. branches[idx].name, vim.log.levels.INFO)
+        M.display_chat_history() -- Refresh display to show new branch
+      end
+    end
+  end)
+end
+
+-- Function to switch to chat list window
+function M.switch_to_chat_list()
+  -- Close the current chat window
+  if config.chat_buffer and vim.api.nvim_buf_is_valid(config.chat_buffer) then
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_buf(win) == config.chat_buffer then
+        vim.api.nvim_win_close(win, true)
+      end
+    end
+  end
+  
+  -- Open the chat selection window
+  create_chat_selection_window()
 end
 
 -- Function to create input buffer for invisible mode
@@ -507,16 +940,21 @@ end
 
 -- Function to send prompt in invisible mode
 function M.send_prompt_invisible(prompt)
-  -- Add user prompt to history with temporary response
-  add_to_chat_history(prompt, "Processing...")
+  -- Add user prompt to current chat history with temporary response
+  add_to_current_chat_history(prompt, "Processing...")
   
   -- Execute the qwen CLI prompt command asynchronously
   local cmd = string.format("%s prompt '%s'", config.qwen_cli_path, prompt:gsub("'", "'\"'\"'"))
   execute_qwen_cmd_async(cmd, function(output)
-    -- Update the last entry in chat history with the actual response
-    if #config.chat_history > 0 then
-      config.chat_history[#config.chat_history].response = output or "No response received"
-      M.display_chat_history()
+    -- Update the last entry in current chat history with the actual response
+    local chat = storage.get_current_chat()
+    if chat and #chat.history > 0 then
+      local last_msg = chat.history[#chat.history]
+      if last_msg.prompt == prompt then
+        last_msg.response = output or "No response received"
+        storage.save_chats()  -- Save the updated response
+        M.display_chat_history()
+      end
     end
   end)
 end
@@ -541,6 +979,10 @@ end
 -- Function to open input for invisible mode (for sending prompts)
 function M.open_invisible_input()
   if config.invisible_mode then
+    -- Ensure we have a current chat
+    if not storage.get_current_chat() then
+      storage.create_chat("Default Chat")
+    end
     create_input_buffer()
   else
     vim.notify("Invisible mode is not enabled. Use :QwenSetup with invisible_mode=true", vim.log.levels.WARN)
@@ -552,6 +994,10 @@ local qwen_terminal_buf = nil
 
 function M.toggle_qwen_chat()
   if config.invisible_mode then
+    -- Ensure persistent data is loaded and a chat exists
+    if next(config.chats) == nil then
+      storage.create_chat("Default Chat")
+    end
     M.toggle_invisible_chat()
   else
     -- Find and close any existing Qwen chat terminals first to ensure fresh interface
@@ -601,6 +1047,14 @@ function M.setup(opts)
   config.qwen_cli_path = opts.qwen_cli_path or config.qwen_cli_path
   config.invisible_mode = opts.invisible_mode or config.invisible_mode
   
+  -- Load persistent chat data
+  storage.load_chats()
+  
+  -- If no chats exist, create a default one
+  if next(config.chats) == nil then
+    storage.create_chat("Default Chat")
+  end
+  
   -- Set up default keymaps if not disabled
   if opts.disable_keymaps ~= true then
     vim.keymap.set("n", "<leader>qd", M.view_diffs, { desc = "Qwen Code: View file diffs" })
@@ -614,6 +1068,8 @@ function M.setup(opts)
     -- Add keymaps for invisible mode if enabled
     if config.invisible_mode then
       vim.keymap.set("n", "<leader>qo", M.open_invisible_input, { desc = "Qwen Code: Open invisible input" })
+      vim.keymap.set("n", "<leader>qc", M.create_new_chat_from_list, { desc = "Qwen Code: Create new chat" })
+      vim.keymap.set("n", "<leader>ql", M.switch_to_chat_list, { desc = "Qwen Code: Switch to chat list" })
     end
   end
   
@@ -685,6 +1141,17 @@ function M.setup(opts)
   })
   vim.api.nvim_create_user_command("QwenInvisibleInput", M.open_invisible_input, { desc = "Qwen Code: Open invisible input" })
   vim.api.nvim_create_user_command("QwenInvisibleChat", M.toggle_invisible_chat, { desc = "Qwen Code: Toggle invisible chat" })
+  vim.api.nvim_create_user_command("QwenChatList", function(opts)
+    create_chat_selection_window()
+  end, { desc = "Qwen Code: Show chat list" })
+  vim.api.nvim_create_user_command("QwenNewChat", function(opts)
+    if opts.args and opts.args ~= "" then
+      storage.create_chat(opts.args)
+      vim.notify("Created new chat: " .. opts.args, vim.log.levels.INFO)
+    else
+      M.create_new_chat_from_list()
+    end
+  end, { nargs = "?", desc = "Qwen Code: Create new chat" })
 end
 
 return M
