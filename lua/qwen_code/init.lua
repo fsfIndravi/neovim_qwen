@@ -288,7 +288,7 @@ end
 
 -- Function to view file diffs
 function M.view_diffs()
-  execute_qwen_cmd_async(config.qwen_cli_path .. " diff", function(output)
+  execute_qwen_cmd_async({config.qwen_cli_path, "diff"}, function(output)
     if output and output ~= "" then
       local diff_lines = vim.split(output, "\n")
       vim.cmd("botright new")
@@ -309,7 +309,7 @@ end
 -- Function to create a checkpoint
 function M.create_checkpoint(name)
   local checkpoint_name = name or os.date("checkpoint_%Y%m%d_%H%M%S")
-  execute_qwen_cmd_async(config.qwen_cli_path .. " checkpoint create " .. checkpoint_name, function(output)
+  execute_qwen_cmd_async({config.qwen_cli_path, "checkpoint", "create", checkpoint_name}, function(output)
     vim.notify("Checkpoint created: " .. checkpoint_name, vim.log.levels.INFO)
   end)
 end
@@ -321,7 +321,7 @@ function M.restore_checkpoint(name)
       prompt = "Select checkpoint to restore:",
     }, function(choice)
       if choice then
-        execute_qwen_cmd_async(config.qwen_cli_path .. " checkpoint restore " .. choice, function(output)
+        execute_qwen_cmd_async({config.qwen_cli_path, "checkpoint", "restore", choice}, function(output)
           vim.notify("Restored from checkpoint: " .. choice, vim.log.levels.INFO)
         end)
       end
@@ -329,7 +329,7 @@ function M.restore_checkpoint(name)
     return
   end
   
-  execute_qwen_cmd_async(config.qwen_cli_path .. " checkpoint restore " .. name, function(output)
+  execute_qwen_cmd_async({config.qwen_cli_path, "checkpoint", "restore", name}, function(output)
     vim.notify("Restored from checkpoint: " .. name, vim.log.levels.INFO)
   end)
 end
@@ -505,7 +505,7 @@ function M.create_checkpoint_and_branch(checkpoint_name, branch_name)
   
   -- In a real implementation, this would restore the checkpoint, 
   -- create a new branch, and potentially save the chat history at that point
-  execute_qwen_cmd_async(config.qwen_cli_path .. " checkpoint restore " .. checkpoint_name, function(output)
+  execute_qwen_cmd_async({config.qwen_cli_path, "checkpoint", "restore", checkpoint_name}, function(output)
     if output and not string.find(output, "error") then
       -- Store the previous branch information in the new branch data
       config.chat_branches[branch_name] = {
@@ -1113,7 +1113,7 @@ function M.send_input_from_bottom_window()
           last_msg.response = output or "No response received"
           
           -- Get diff after the interaction
-          execute_qwen_cmd_async(config.qwen_cli_path .. " diff", function(diff_output)
+          execute_qwen_cmd_async({config.qwen_cli_path, "diff"}, function(diff_output)
             if diff_output then
               last_msg.diff = diff_output
               store_diff_after_conversation(config.current_chat_id, msg_index, diff_output)
@@ -1235,7 +1235,7 @@ function M.send_prompt_invisible(prompt)
           last_msg.response = output or "No response received"
           
           -- Get diff after the interaction
-          execute_qwen_cmd_async(config.qwen_cli_path .. " diff", function(diff_output)
+          execute_qwen_cmd_async({config.qwen_cli_path, "diff"}, function(diff_output)
             if diff_output then
               last_msg.diff = diff_output
               store_diff_after_conversation(config.current_chat_id, #branch.history, diff_output)
