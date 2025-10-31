@@ -858,22 +858,17 @@ function M.create_chat_buffer_with_layout(chat_id)
   -- Create a new tabpage for the chat
   vim.cmd("tabnew")
   
-  -- First create the left and right panels side by side
-  vim.cmd("botright 30vsplit")
+  -- Create input window first
+  vim.cmd("botright 3split")
+  vim.api.nvim_win_set_buf(0, input_buf)
+  
+  -- Move to top area and create the left-right split there
+  vim.cmd("wincmd t")  -- Go to top-left window
+  vim.cmd("30vsplit")  -- Create left panel (30 columns wide)
   vim.api.nvim_win_set_buf(0, left_buf)
   
-  vim.cmd("vertical resize 30")
-  vim.cmd("vsplit")
+  vim.cmd("vsplit")  -- Create right panel
   vim.api.nvim_win_set_buf(0, right_buf)
-  vim.cmd("vertical resize 50")
-  
-  -- Now split the entire layout horizontally to add the input window at the bottom
-  vim.cmd("wincmd t")  -- Go to the top-left window
-  vim.cmd("wincmd J")  -- Move current window to the bottom (this combines the top area with input area)
-  
-  -- Now we need to create the bottom input window
-  vim.cmd("botright 3split")  -- Create a 3-line bottom split for input
-  vim.api.nvim_win_set_buf(0, input_buf)
   
   -- Store buffer references
   config.chat_buffers[chat_id] = {
